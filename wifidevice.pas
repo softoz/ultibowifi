@@ -84,6 +84,11 @@ const
 
   RECEIVE_REQUEST_PACKET_COUNT = 16;
 
+  SMB_DATA_VERSION_SHIFT = 16; 	// Host protocol version
+  SDPCM_PROT_VERSION = 4;       // Current protocol version
+
+  SDPCM_SEQ_WRAP = 256;
+
   // BCDC Header Flags
   BCDC_PROTOCOL_VERSION = 2;  // Protocol version
   BCDC_VERSION_MASK = $f0;    // Protocol version mask
@@ -315,24 +320,26 @@ type
     packetlengths: array[0..MAX_GLOM_PACKETS-1] of word;     // puts an upper limit on number of coalesced packets but should be ok.
   end;
 
+  // SDPCM (SDIO Protocol Control Management) Header
   PSDPCM_HEADER = ^SDPCM_HEADER;
   SDPCM_HEADER = record
     // sdpcm_sw_header     (hardware extension header)
-     seq,                  // rx/tx sequence number
-     chan,                 // 4 MSB channel number, 4 LSB aritrary flag
-     nextlen,              // length of next data frame, reserved for Tx
-     hdrlen,               // data offset
-     flow,                 // flow control bits, reserved for tx
+     seq,                 // rx/tx sequence number
+     chan,                // 4 MSB channel number, 4 LSB aritrary flag
+     nextlen,             // length of next data frame, reserved for Tx
+     hdrlen,              // data offset
+     flow,                // flow control bits, reserved for tx
      credit: byte;        // maximum sequence number allowed by firmware for Tx
      reserved: word;      // reserved
   end;
 
+  // BCDC (Broadcom CDC) Header
   PBCDC_HEADER = ^BCDC_HEADER;
   BCDC_HEADER = record
     flags,                // flags contain protocol and checksum info
     priority,             // 802.1d priority and USB flow control info (bit 4:7)
     flags2,               // additional flags containing dongle interface index
-    data_offset: byte;   // start of packet data. header is following by firmware signals
+    data_offset: byte;    // start of packet data. header is following by firmware signals
   end;
 
   IOCTL_CMDP = ^IOCTL_CMD;
@@ -655,6 +662,7 @@ type
     FRequestQueueP: PWIFIRequestItem;
     FLastRequestQueueP: PWIFIRequestItem;
     FQueueProtect: TCriticalSectionHandle;
+    function TransmitAllowed: boolean;
     procedure ProcessDevicePacket(var responseP: PIOCTL_MSG;
                              NetworkEntryP: PNetworkEntry;
                              var bytesleft: longword;
@@ -733,6 +741,7 @@ type
 
    txglom: Boolean;
    txseq: byte;            // ioctl tx sequence number.
+   txmax: byte;            // ioctl max tx sequence number.
    ioctl_reqid: LongWord;  // ioctl request id used to match request to response. starts at 1 because 0 is reserved for an event entry.
 
    macaddress: THardwareAddress;
@@ -807,10 +816,6 @@ var
   WIFI_LOG_ENABLED: boolean = false;
 
 var
-  // defines whether to inject waits into packet transmission when the firmware
-  // credit value indicates internal buffers are filling up.
-  CYW43455_USE_FIRMWARE_CREDIT_VALUE: Boolean = FALSE;
-
   // Log level as used by the supplicant. Enables us to control it from the device
   // driver source instead of having to change the supplicant source.
   WPASupplicantLogLevel: integer = MSG_INFO; cvar;
@@ -1119,6 +1124,7 @@ begin
       {$ENDIF}
 
       // Setup request id and tx sequence
+      PCYW43455Network(Network)^.txseq := SDPCM_SEQ_WRAP - 1;
       PCYW43455Network(Network)^.ioctl_reqid := 1;
 
       // Create Up Semaphore
@@ -1355,6 +1361,13 @@ begin
 
       {Destroy Up Semaphore}
       SemaphoreDestroy(PCYW43455Network(Network)^.NetworkUpSignal);
+
+      {Clear Request ID and TX sequence}
+      PCYW43455Network(Network)^.txseq := 0;
+      PCYW43455Network(Network)^.txmax := 0;
+      PCYW43455Network(Network)^.ioctl_reqid := 0;
+
+      //To Do //TestingSDIO // More to add here
 
       Result := ERROR_SUCCESS;
     finally
@@ -2696,7 +2709,7 @@ begin
 
   WIFIDeviceSetBackplaneWindow(Network, Network^.sdregs);
 
-  cfgwritel(Network, Network^.sdregs + Sbmboxdata, 4 shl 16);   // set protocol version
+  cfgwritel(Network, Network^.sdregs + Sbmboxdata, 4 shl 16);   // set protocol version //SDPCM_PROT_VERSION
   cfgwritel(Network, Network^.sdregs + Intmask, FrameInt or MailboxInt or Fcchange);
 
   // enable function 2
@@ -2821,10 +2834,6 @@ begin
       end;
 
       cmdp^.sdpcmheader.seq := Network^.txseq;
-      if (Network^.txseq < 255) then
-        Network^.txseq += 1
-      else
-        Network^.txseq := 0;
 
       if (Network^.txglom) then
         cmdp^.sdpcmheader.hdrlen := 20
@@ -2867,7 +2876,9 @@ begin
 
       Res := SDIOFunctionWrite(Network^.Func2, BAK_BASE_ADDR and $1FFFF{ SB_32BIT_WIN}, msgp, TransmitLen);
       if (Res <> MMC_STATUS_SUCCESS) then
-        WIFILogError(nil, 'CYW43455: failed to send cmd53 for ioctl command ' + inttostr(res));
+        WIFILogError(nil, 'CYW43455: failed to send cmd53 for ioctl command ' + inttostr(res))
+      else
+        Network^.txseq := (Network^.txseq + 1) mod SDPCM_SEQ_WRAP;
 
       // Release lock (Always)
       MutexUnlock(Network^.Network.Lock);
@@ -3799,6 +3810,12 @@ begin
   Result := CurP;
 end;
 
+function TCYW43455WorkerThread.TransmitAllowed: boolean;
+begin
+  // Check TX maximum is greater than next TX sequence
+  Result := ((FNetwork^.txmax - FNetwork^.txseq) <> 0) and (((FNetwork^.txmax - FNetwork^.txseq) and $80) = 0);
+end;
+
 procedure TCYW43455WorkerThread.ProcessDevicePacket(var responseP: PIOCTL_MSG;
                              NetworkEntryP: PNetworkEntry;
                              var bytesleft: longword;
@@ -4000,7 +4017,7 @@ var
   GlomDescriptor: TGlomDescriptor;
   p: integer;
   PrevResponseP: PIOCTL_MSG;
-  LastCredit: byte;
+  txmax: byte;
   seqdiff: integer;
   SDPCMHeaderP: PSDPCM_HEADER;
   BCDCHeaderP: PBCDC_HEADER;
@@ -4012,7 +4029,6 @@ begin
 
   ThreadSetName(ThreadGetCurrent, 'CYW43455 Worker Thread');
 
-  FNetwork^.txseq := 0;
   FMaxBlockSize := FNetwork^.Func2^.MaxBlockSize;
 
   try
@@ -4090,8 +4106,6 @@ begin
                 remainder := 0;
                end;
 
-               LastCredit := ResponseP^.Cmd.sdpcmheader.credit;
-
                if (ResponseP^.Len <= NetworkEntryP^.Size) and (ResponseP^.Len > 0) then
                begin
                  if (blockcount > 0) then
@@ -4121,9 +4135,18 @@ begin
                  end;
 
                   if ((responseP^.cmd.sdpcmheader.chan and $f) <= 2) then
-                    ProcessDevicePacket(responseP, NetworkEntryP, bytesleft, isfinished)
-                  else
-                  if ((responseP^.cmd.sdpcmheader.chan and $f) = 3) then
+                  begin
+                    txmax := ResponseP^.cmd.sdpcmheader.credit;
+                    if (txmax - FNetwork^.txseq) > $40 then
+                    begin
+                      WIFILogError(nil, 'CYW43455: Max TX sequence error (txseq=' + IntToStr(FNetwork^.txseq) + ' txmax=' + IntToStr(txmax) + ')');
+                      txmax := FNetwork^.txseq + 2;
+                    end;
+                    FNetwork^.txmax := txmax;
+
+                    ProcessDevicePacket(responseP, NetworkEntryP, bytesleft, isfinished);
+                  end
+                  else if ((responseP^.cmd.sdpcmheader.chan and $f) = 3) then
                   begin
                      {"glomming" packet (superframe) }
 
@@ -4171,6 +4194,14 @@ begin
                        {process each subpacket}
                        for p := 0 to nGlomPackets-1 do
                        begin
+                         txmax := ResponseP^.cmd.sdpcmheader.credit;
+                         if (txmax - FNetwork^.txseq) > $40 then
+                         begin
+                           WIFILogError(nil, 'CYW43455: Max TX sequence error (txseq=' + IntToStr(FNetwork^.txseq) + ' txmax=' + IntToStr(txmax) + ')');
+                           txmax := FNetwork^.txseq + 2;
+                         end;
+                         FNetwork^.txmax := txmax;
+
                          ProcessDevicePacket(ResponseP, NetworkEntryP, bytesleft, isfinished);
 
                          {This scenario should never occur - it results in data loss if it does}
@@ -4237,7 +4268,7 @@ begin
         // now look at the transmit queue and see if there is anything to send.
 
         {Check Count}
-        while FNetwork^.Network.TransmitQueue.Count > 0 do
+        while (FNetwork^.Network.TransmitQueue.Count > 0) and TransmitAllowed do
         begin
           {Get Entry}
           NetworkEntryP := FNetwork^.Network.TransmitQueue.Entries[FNetwork^.Network.TransmitQueue.Start];
@@ -4271,30 +4302,6 @@ begin
                 BCDCHeaderP^.flags2 := 0;
                 BCDCHeaderP^.data_offset := 0;
 
-                // needs thread protection?
-                if (FNetwork^.txseq < 255) then
-                  FNetwork^.txseq := FNetwork^.txseq + 1
-                else
-                  FNetwork^.txseq := 0;
-
-                // If we are beyond the sending limit then we need to wait a bit.
-                // it may be more advantageous to drop out of the loop and send the rest
-                // of the data next time, as we'd likely get a credit update from the reading
-                // code, but that is a larger change.
-                if (CYW43455_USE_FIRMWARE_CREDIT_VALUE) then
-                begin
-                  seqdiff := LastCredit - FNetwork^.txseq;
-                  if (seqdiff < 0) then
-                    seqdiff := seqdiff + 256;
-
-                  if (seqdiff > 127) then
-                  begin
-                    // the sleep here should allow the firmware to empty its send buffers a bit.
-                    // perhaps the sleep should be a function of the difference value.
-                    sleep(30);
-                  end;
-                end;
-
                 PIOCTL_MSG(PacketP^.Buffer)^.len := PacketP^.length + IOCTL_LEN_BYTES + SDPCM_HEADER_SIZE + BCDC_HEADER_SIZE;
                 PIOCTL_MSG(PacketP^.Buffer)^.notlen := not PIOCTL_MSG(PacketP^.Buffer)^.len;
 
@@ -4312,15 +4319,18 @@ begin
                 begin
                   if SDIOFunctionReadWriteExtended(FNetwork^.Func2, True,
                         BAK_BASE_ADDR and $1ffff, false, PacketP^.Buffer, blockcount * FMaxBlockSize) <> MMC_STATUS_SUCCESS then
-                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data blocks txseq='+inttostr(FNetwork^.txseq)+' lastcredit='+inttostr(LastCredit));
+                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data blocks txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax));
                 end;
 
                 if (remainder > 0) then
                 begin
                   if SDIOFunctionReadWriteExtended(FNetwork^.Func2, True,
                         BAK_BASE_ADDR and $1ffff, false, PacketP^.Buffer + blockcount * FMaxBlockSize, remainder) <> MMC_STATUS_SUCCESS then
-                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data remainder txseq='+inttostr(FNetwork^.txseq)+' lastcredit='+inttostr(LastCredit));
+                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data remainder txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax));
                 end;
+
+                // Update TX sequence number
+                FNetwork^.txseq := (FNetwork^.txseq + 1) mod SDPCM_SEQ_WRAP;
 
                 if (WIFI_USE_SUPPLICANT) then
                 begin
