@@ -776,8 +776,6 @@ function WIFIDeviceDownloadFirmware(Network: PCYW43455Network): Longword;
 procedure sbreset(Network: PCYW43455Network; regs: longword; pre: word; ioctl: word);
 procedure sbdisable(Network: PCYW43455Network; regs: longword; pre: word; ioctl: word);
 
-procedure WIFILogError(Network: PCYW43455Network; const AText: String); inline;
-
 {primary function for the user to call to join a wireless network}
 function WirelessJoinNetwork(JoinType: TWIFIJoinType;
                              timeout: integer = 10000): longword; cdecl;
@@ -812,6 +810,11 @@ function FirmwareWirelessJoinNetwork(ssid: string; security_key: string;
 
 function WirelessLeaveNetwork: longword;
 
+procedure WIFILogInfo(Network: PCYW43455Network; const AText: String); inline;
+procedure WIFILogWarn(Network: PCYW43455Network; const AText: String); inline;
+procedure WIFILogError(Network: PCYW43455Network; const AText: String); inline;
+procedure WIFILogDebug(Network: PCYW43455Network; const AText: String); inline;
+
 var
   WIFI_LOG_ENABLED: boolean = false;
 
@@ -820,7 +823,7 @@ var
   // driver source instead of having to change the supplicant source.
   WPASupplicantLogLevel: integer = MSG_INFO; cvar;
 
-  WIFI_DEFAULT_LOG_LEVEL:LongWord = WIFI_LOG_LEVEL_ERROR; {Minimum level for WIFI messages.  Only messages with level greater than or equal to this will be printed}
+  WIFI_DEFAULT_LOG_LEVEL:LongWord = WIFI_LOG_LEVEL_DEBUG; {Minimum level for WIFI messages.  Only messages with level greater than or equal to this will be printed}
 
 implementation
 
@@ -871,7 +874,6 @@ procedure UltiboEloopTerminate; cdecl; external;
 
 procedure sbenable(Network: PCYW43455Network); forward;
 function WirelessInit(Network: PCYW43455Network): longword; forward;
-procedure WIFILogInfo(Network: PCYW43455Network;const AText: String); forward;
 
 function WIFIDeviceSDIODriverBind(MMC: PMMCDevice; Func: PSDIOFunction): LongWord; forward;
 function WIFIDeviceSDIODriverUnbind(MMC: PMMCDevice; Func: PSDIOFunction): LongWord; forward;
@@ -1050,24 +1052,28 @@ begin
  LoggingOutputEx(LOGGING_FACILITY_DEVICES,LogLevelToLoggingSeverity(Level),'WIFIdevice',WorkBuffer + AText);
 end;
 
+procedure WIFILogInfo(Network: PCYW43455Network; const AText: String); inline;
+begin
+ {}
+ WIFILog(WIFI_LOG_LEVEL_INFO,Network,AText);
+end;
+
+procedure WIFILogWarn(Network: PCYW43455Network; const AText: String); inline;
+begin
+ {}
+ WIFILog(WIFI_LOG_LEVEL_WARN,Network,AText);
+end;
+
 procedure WIFILogError(Network: PCYW43455Network; const AText: String); inline;
 begin
  {}
  WIFILog(WIFI_LOG_LEVEL_ERROR,Network,AText);
 end;
 
-{==============================================================================}
-
 procedure WIFILogDebug(Network: PCYW43455Network; const AText: String); inline;
 begin
  {}
  WIFILog(WIFI_LOG_LEVEL_DEBUG,Network,AText);
-end;
-
-procedure WIFILogInfo(Network: PCYW43455Network; const AText: String); inline;
-begin
- {}
- WIFILog(WIFI_LOG_LEVEL_INFO,Network,AText);
 end;
 
 function CYW43455DeviceOpen(Network:PNetworkDevice):LongWord;
@@ -4018,7 +4024,6 @@ var
   p: integer;
   PrevResponseP: PIOCTL_MSG;
   txmax: byte;
-  seqdiff: integer;
   SDPCMHeaderP: PSDPCM_HEADER;
   BCDCHeaderP: PBCDC_HEADER;
 
