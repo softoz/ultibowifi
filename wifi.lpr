@@ -428,8 +428,9 @@ begin
 
       Sleep(1000);
       HeapStatus := GetFPCHeapStatus;
-      ConsoleWindowWriteEx(CPUWindow, 'Memory Used ' + inttostr(HeapStatus.CurrHeapUsed) + '    ', 1, 10, COLOR_BLACK, COLOR_WHITE);
+      ConsoleWindowWriteEx(CPUWindow, 'Memory Used ' + inttostr(HeapStatus.CurrHeapUsed) + '    ', 1, 11, COLOR_BLACK, COLOR_WHITE);
       ConsoleWindowWriteEx(CPUWindow, 'Received Glom Bytes ' + inttostr(CYW43455Network^.ReceiveGlomPacketSize) + '    ', 1, 9, COLOR_BLACK, COLOR_WHITE);
+      ConsoleWindowWriteEx(CPUWindow, 'Transmit No Window Count ' + inttostr(CYW43455Network^.TransmitNoWindowCount) + '    ', 1, 10, COLOR_BLACK, COLOR_WHITE);
 
     end;
 

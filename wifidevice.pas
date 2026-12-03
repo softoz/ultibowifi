@@ -764,6 +764,7 @@ type
 
    ReceiveGlomPacketCount: LongWord;              {number of Glom packets received}
    ReceiveGlomPacketSize: LongWord;               {total bytes received via Glom packets}
+   TransmitNoWindowCount: LongWord;               {Number of times no transmit window was available}
 end;
 
 function WIFIDeviceInitialize(Network: PCYW43455Network): LongWord;
@@ -2882,8 +2883,16 @@ begin
 
       Res := SDIOFunctionWrite(Network^.Func2, BAK_BASE_ADDR and $1FFFF{ SB_32BIT_WIN}, msgp, TransmitLen);
       if (Res <> MMC_STATUS_SUCCESS) then
-        WIFILogError(nil, 'CYW43455: failed to send cmd53 for ioctl command ' + inttostr(res))
+      begin
+        WIFILogError(nil, 'CYW43455: failed to send cmd53 for ioctl command ' + inttostr(res));
+
+        Network^.WorkerThread.DoneWithRequest(WorkerRequestP);
+
+        Result := Res;
+        exit;
+      end
       else
+        // Update TX sequence number
         Network^.txseq := (Network^.txseq + 1) mod SDPCM_SEQ_WRAP;
 
       // Release lock (Always)
@@ -2896,6 +2905,7 @@ begin
         Network^.WorkerThread.DoneWithRequest(WorkerRequestP);
 
         Lock := False;
+        Result := MMC_STATUS_TIMEOUT;
         exit;
       end;
 
@@ -2905,6 +2915,7 @@ begin
       begin
         Network^.WorkerThread.DoneWithRequest(WorkerRequestP);
 
+        Result := MMC_STATUS_OPERATION_FAILED;
         exit;
       end;
 
@@ -2913,6 +2924,10 @@ begin
       if (ResponseP = nil) then
       begin
         WIFILogError(nil, 'CYW43455: Nil response item in WirelessIOCTLCommand');
+
+        Network^.WorkerThread.DoneWithRequest(WorkerRequestP);
+
+        Result := MMC_STATUS_INVALID_DATA;
         exit;
       end;
 
@@ -3820,6 +3835,8 @@ function TCYW43455WorkerThread.TransmitAllowed: boolean;
 begin
   // Check TX maximum is greater than next TX sequence
   Result := ((FNetwork^.txmax - FNetwork^.txseq) <> 0) and (((FNetwork^.txmax - FNetwork^.txseq) and $80) = 0);
+
+  if not Result then Inc(FNetwork^.TransmitNoWindowCount);
 end;
 
 procedure TCYW43455WorkerThread.ProcessDevicePacket(var responseP: PIOCTL_MSG;
@@ -4009,6 +4026,7 @@ end;
 
 procedure TCYW43455WorkerThread.Execute;
 var
+  Status: LongWord;
   istatus: longword;
   responseP: PIOCTL_MSG;
   blockcount, remainder, offset: longword;
@@ -4033,6 +4051,7 @@ begin
   {$ENDIF}
 
   ThreadSetName(ThreadGetCurrent, 'CYW43455 Worker Thread');
+  ThreadSetPriority(ThreadGetCurrent, THREAD_PRIORITY_HIGHER);
 
   FMaxBlockSize := FNetwork^.Func2^.MaxBlockSize;
 
@@ -4077,9 +4096,14 @@ begin
 
          if (ResponseP <> nil) and (NetworkEntryP <> nil) and (istatus and $40 = $40) then
          begin
-           if SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, ResponseP, IOCTL_LEN_BYTES) <> MMC_STATUS_SUCCESS then
+           Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, ResponseP, IOCTL_LEN_BYTES);
+           if Status <> MMC_STATUS_SUCCESS then
            begin
-             WIFILogError(nil, 'CYW43455: Error trying to read SDPCM header');
+             WIFILogError(nil, 'CYW43455: Error trying to read SDPCM header (Status=' + MMCStatusToString(Status) + ')');
+
+             {Update Statistics}
+             Inc(FNetwork^.Network.ReceiveErrors);
+
              exit;
            end
            else
@@ -4113,21 +4137,25 @@ begin
 
                if (ResponseP^.Len <= NetworkEntryP^.Size) and (ResponseP^.Len > 0) then
                begin
+                 Status := MMC_STATUS_SUCCESS;
+
                  if (blockcount > 0) then
                  begin
                    // Read the rest of first block to maintain alignment for DMA (PIO)
-                   if SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + IOCTL_LEN_BYTES, FMaxBlockSize - IOCTL_LEN_BYTES) <> MMC_STATUS_SUCCESS then
-                     WIFILogError(nil, 'CYW43455: Error trying to read first block for ioctl response');
+                   Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + IOCTL_LEN_BYTES, FMaxBlockSize - IOCTL_LEN_BYTES);
+                   if Status <> MMC_STATUS_SUCCESS then
+                     WIFILogError(nil, 'CYW43455: Error trying to read first block for ioctl response (Status=' + MMCStatusToString(Status) + ')');
 
-                   if (blockcount > 1) then
+                   if (Status = MMC_STATUS_SUCCESS) and (blockcount > 1) then
                    begin
                      // Read the full blocks as a single request (DMA)
-                     if SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + FMaxBlockSize, (blockcount - 1) * FMaxBlockSize) <> MMC_STATUS_SUCCESS then
-                       WIFILogError(nil, 'CYW43455: Error trying to read blocks for ioctl response');
+                     Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + FMaxBlockSize, (blockcount - 1) * FMaxBlockSize);
+                     if Status <> MMC_STATUS_SUCCESS then
+                       WIFILogError(nil, 'CYW43455: Error trying to read blocks for ioctl response (Status=' + MMCStatusToString(Status) + ')');
                    end;
                  end;
 
-                 if (remainder > 0) then
+                 if (Status = MMC_STATUS_SUCCESS) and (remainder > 0) then
                  begin
                    if blockcount = 0 then
                      offset := IOCTL_LEN_BYTES
@@ -4135,9 +4163,13 @@ begin
                      offset := 0;
 
                    // Read the partial last block (PIO)
-                   if SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + offset + blockcount * FMaxBlockSize, remainder) <> MMC_STATUS_SUCCESS then
-                     WIFILogError(nil, 'CYW43455: Error trying to read remainder for ioctl response (len='+inttostr(responsep^.len)+')');
+                   Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, pbyte(responsep) + offset + blockcount * FMaxBlockSize, remainder);
+                   if Status <> MMC_STATUS_SUCCESS then
+                     WIFILogError(nil, 'CYW43455: Error trying to read remainder for ioctl response (len='+inttostr(responsep^.len) + ' Status=' + MMCStatusToString(Status) + ')');
                  end;
+
+                 if Status = MMC_STATUS_SUCCESS then
+                 begin
 
                   if ((responseP^.cmd.sdpcmheader.chan and $f) <= 2) then
                   begin
@@ -4211,9 +4243,14 @@ begin
 
                          {This scenario should never occur - it results in data loss if it does}
                          if (isfinished) and (p < nGlomPackets-1) then
+                         begin
                            WIFILogError(nil, 'CYW43455: Error: there was not enough buffer space '
                                              + 'available to process the superpacket (bytesleft='
                                              + bytesleft.tostring + ' this len=' + GlomDescriptor.packetlengths[p].ToString + ')');
+
+                           {Update Statistics}
+                           Inc(FNetwork^.Network.ReceiveErrors);
+                         end;
 
                          {our buffer location must be updated after processdevicepacket because the individual packet
                           has a length that is 16 byte aliged, whereas the packet length in the individual packet is a data length}
@@ -4230,21 +4267,41 @@ begin
                   begin
                     WIFILogError(nil,'CYW43455: Unrecognised channel message received channel='+inttohex(responseP^.cmd.sdpcmheader.chan and $f, 2) + ' msglen='+inttostr(responsep^.len));
                     hexdump(pbyte(responsep), responsep^.len, 'Unrecognised message on channel ' + inttohex(responseP^.cmd.sdpcmheader.chan and $f, 2));
+
+                    {Update Statistics}
+                    Inc(FNetwork^.Network.ReceiveErrors);
                   end;
+
+                 end
+                 else
+                 begin
+                   {Update Statistics}
+                   Inc(FNetwork^.Network.ReceiveErrors);
+                 end;
                end
                else
+               begin
                  if (ResponseP^.Len > 0) then
+                 begin
                    WIFILogError(nil, 'CYW43455: Could not read a large message into an undersized buffer (len='+inttostr(responsep^.len)+')');
+
+                   {Update Statistics}
+                   Inc(FNetwork^.Network.ReceiveErrors);
+                 end;
+               end;
 
                // read next sdpcm header (may not be one present in which case everything will be zero including length)
                if (not isFinished) and (SDIOFunctionReadWriteExtended(FNetwork^.Func2, False, BAK_BASE_ADDR and $1ffff, false, ResponseP, IOCTL_LEN_BYTES) <> MMC_STATUS_SUCCESS) then
                begin
                  WIFILogError(nil, 'CYW43455: Error trying to read SDPCM header (repeat)');
+
+                 {Update Statistics}
+                 Inc(FNetwork^.Network.ReceiveErrors);
+
                  exit;
                end;
              end;
            end;
-
          end;
 
         // if we put something into the receive buffer, pass it on the network layer via the receive queue.
@@ -4315,27 +4372,33 @@ begin
                 blockcount := txlen div FMaxBlockSize;
                 remainder := txlen mod FMaxBlockSize;
 
-                //Update Statistics
-                Inc(FNetwork^.Network.TransmitCount);
-                Inc(FNetwork^.Network.TransmitBytes, txlen);
+                Status := MMC_STATUS_SUCCESS;
 
                 //send data
                 if (blockcount > 0) then
                 begin
-                  if SDIOFunctionReadWriteExtended(FNetwork^.Func2, True,
-                        BAK_BASE_ADDR and $1ffff, false, PacketP^.Buffer, blockcount * FMaxBlockSize) <> MMC_STATUS_SUCCESS then
-                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data blocks txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax));
+                  Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, True, BAK_BASE_ADDR and $1ffff,
+                                                          false, PacketP^.Buffer, blockcount * FMaxBlockSize);
+                  if Status <> MMC_STATUS_SUCCESS then
+                    WIFILogError(nil, 'CYW43455: Failed to transmit packet data blocks (txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax) + ' Status=' + MMCStatusToString(Status) + ')');
                 end;
 
-                if (remainder > 0) then
+                if (Status = MMC_STATUS_SUCCESS) and (remainder > 0) then
                 begin
-                  if SDIOFunctionReadWriteExtended(FNetwork^.Func2, True,
-                        BAK_BASE_ADDR and $1ffff, false, PacketP^.Buffer + blockcount * FMaxBlockSize, remainder) <> MMC_STATUS_SUCCESS then
-                          WIFILogError(nil, 'CYW43455: Failed to transmit packet data remainder txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax));
+                  Status := SDIOFunctionReadWriteExtended(FNetwork^.Func2, True, BAK_BASE_ADDR and $1ffff,
+                                                          false, PacketP^.Buffer + blockcount * FMaxBlockSize, remainder);
+                  if Status <> MMC_STATUS_SUCCESS then
+                    WIFILogError(nil, 'CYW43455: Failed to transmit packet data remainder (txseq='+inttostr(FNetwork^.txseq)+' txmax='+inttostr(FNetwork^.txmax) + ' Status=' + MMCStatusToString(Status) + ')');
                 end;
 
-                // Update TX sequence number
-                FNetwork^.txseq := (FNetwork^.txseq + 1) mod SDPCM_SEQ_WRAP;
+                if Status = MMC_STATUS_SUCCESS then
+                begin
+                  //Update Statistics
+                  Inc(FNetwork^.Network.TransmitCount);
+                  Inc(FNetwork^.Network.TransmitBytes, txlen);
+
+                  // Update TX sequence number
+                  FNetwork^.txseq := (FNetwork^.txseq + 1) mod SDPCM_SEQ_WRAP;
 
                 if (WIFI_USE_SUPPLICANT) then
                 begin
@@ -4360,6 +4423,12 @@ begin
                   end;
                 end;
 
+                end
+                else
+                begin
+                  {Update Statistics}
+                  Inc(FNetwork^.Network.TransmitErrors);
+                end;
               end;
             end;
           end;
